@@ -1,0 +1,19 @@
+{
+  "name": "hospital-dbms-portal",
+  "version": "1.0.0",
+  "description": "BMSCE DBMS Micro Project (26CS3IPDBM) - Hospital Patient, Doctor & Pharmacy Analytics Portal with Live SQL Query Console",
+  "main": "server.js",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "mysql2": "^3.11.3",
+    "sql.js": "^1.12.0"
+  }
+}
