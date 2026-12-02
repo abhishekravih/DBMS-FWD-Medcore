@@ -2,18 +2,26 @@ const state = {
   authMode: 'login', // 'login' | 'register'
   authRole: 'patient', // 'patient' | 'doctor' | 'pharmacy'
   user: null,
+  managerToken: sessionStorage.getItem('medcore_mgr_token') || null,
   doctors: [],
   medicines: [],
-  lastSqlResult: null
+  lastSqlResult: null,
+  sqlHistory: JSON.parse(localStorage.getItem('medcore_sql_history') || '[]'),
+  historyIndex: -1
 };
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 async function api(url, options = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (state.managerToken && (url.startsWith('/api/manager') || url.startsWith('/api/sql'))) {
+    headers.Authorization = `Bearer ${state.managerToken}`;
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options
+    credentials: 'include',
+    ...options,
+    headers
   });
   const data = await res.json();
   if (!res.ok) {
@@ -58,10 +66,12 @@ async function initApp() {
     if (health.engine === 'mysql') {
       label.textContent = `MySQL · ${health.database}`;
       badge.className = 'db-indicator is-mysql';
+      document.getElementById('termConnectionLine').textContent = `Connected to ${health.detail}`;
     } else {
       label.textContent = 'Local SQL';
       badge.title = health.detail;
       badge.className = 'db-indicator is-fallback';
+      document.getElementById('termConnectionLine').textContent = `${health.detail} (${health.database})`;
     }
   } catch (err) {
     const badge = document.getElementById('dbStatusBadge');
@@ -69,10 +79,25 @@ async function initApp() {
   }
 
   await loadPublicDoctors();
-  await loadSqlPresets();
   await suggestNextRegistrationId();
 
-  // Restore session if present
+  // Check if already authenticated as Manager (or navigated to /manager)
+  if (state.managerToken || window.location.pathname === '/manager') {
+    try {
+      await api('/api/manager/session');
+      await enterManagerTerminal();
+      return;
+    } catch {
+      state.managerToken = null;
+      sessionStorage.removeItem('medcore_mgr_token');
+      if (window.location.pathname === '/manager') {
+        showManagerLoginGate();
+        return;
+      }
+    }
+  }
+
+  // Restore standard user session if present
   const saved = localStorage.getItem('medcore_user');
   if (saved) {
     try {
@@ -265,7 +290,6 @@ function switchWorkspaceTab(tabName) {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
   });
   document.getElementById('tabDashboard').classList.toggle('hidden', tabName !== 'dashboard');
-  document.getElementById('tabSql').classList.toggle('hidden', tabName !== 'sql');
   document.getElementById('tabSchema').classList.toggle('hidden', tabName !== 'schema');
 }
 
@@ -605,20 +629,147 @@ document.getElementById('addMedForm').addEventListener('submit', async (e) => {
 });
 
 // ---------------------------------------------------------------------------
-// LIVE SQL QUERY CONSOLE
+// MANAGER AUTH GATE & WEB SQL TERMINAL
 // ---------------------------------------------------------------------------
-async function loadSqlPresets() {
+function hideAllTopSections() {
+  document.getElementById('authSection').classList.add('hidden');
+  document.getElementById('workspaceSection').classList.add('hidden');
+  document.getElementById('managerLoginSection').classList.add('hidden');
+  document.getElementById('managerTerminalSection').classList.add('hidden');
+}
+
+function showManagerLoginGate() {
+  hideAlert('managerAuthAlert');
+  document.getElementById('managerPasswordInput').value = '';
+  hideAllTopSections();
+  document.getElementById('userChip').classList.add('hidden');
+  document.getElementById('managerLoginSection').classList.remove('hidden');
+  document.getElementById('managerPasswordInput').focus();
+}
+
+document.getElementById('openManagerGateBtn').addEventListener('click', async () => {
+  if (state.managerToken) {
+    try {
+      await api('/api/manager/session');
+      await enterManagerTerminal();
+      return;
+    } catch {
+      state.managerToken = null;
+      sessionStorage.removeItem('medcore_mgr_token');
+    }
+  }
+  showManagerLoginGate();
+});
+
+document.getElementById('backFromManagerGateBtn').addEventListener('click', () => {
+  hideAllTopSections();
+  document.getElementById('authSection').classList.remove('hidden');
+  if (window.location.pathname === '/manager') {
+    window.history.replaceState({}, '', '/');
+  }
+});
+
+document.getElementById('managerLoginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert('managerAuthAlert');
+  const password = document.getElementById('managerPasswordInput').value;
+  try {
+    const data = await api('/api/manager/login', {
+      method: 'POST',
+      body: JSON.stringify({ password })
+    });
+    state.managerToken = data.token;
+    sessionStorage.setItem('medcore_mgr_token', data.token);
+    await enterManagerTerminal();
+  } catch (err) {
+    showAlert('managerAuthAlert', err.message, 'error');
+  }
+});
+
+document.getElementById('managerLogoutBtn').addEventListener('click', async () => {
+  try {
+    await api('/api/manager/logout', { method: 'POST' });
+  } catch {
+    // ignore
+  }
+  state.managerToken = null;
+  state.lastSqlResult = null;
+  sessionStorage.removeItem('medcore_mgr_token');
+  hideAllTopSections();
+  document.getElementById('authSection').classList.remove('hidden');
+  if (window.location.pathname === '/manager') {
+    window.history.replaceState({}, '', '/');
+  }
+});
+
+async function enterManagerTerminal() {
+  hideAllTopSections();
+  document.getElementById('userChip').classList.add('hidden');
+  document.getElementById('managerTerminalSection').classList.remove('hidden');
+  await Promise.all([loadManagerSchemaSidebar(), loadManagerPresets()]);
+  await runManagerSqlQuery('SHOW TABLES;');
+}
+
+async function loadManagerSchemaSidebar() {
+  try {
+    const data = await api('/api/manager/tables');
+    document.getElementById('termTableCount').textContent = data.tables.length;
+    document.getElementById('termViewCount').textContent = data.views.length;
+
+    const renderObjectRow = (item) => `
+      <div class="term-obj-row">
+        <button type="button" class="term-obj-btn" data-name="${escapeHtml(item.name)}" title="Run SELECT * FROM ${escapeHtml(item.name)}">
+          <span>${escapeHtml(item.name)}</span>
+          <span class="term-obj-rows">${item.rowCount}</span>
+        </button>
+        <button type="button" class="term-desc-btn" data-desc="${escapeHtml(item.name)}" title="DESCRIBE ${escapeHtml(item.name)}">DESC</button>
+      </div>
+    `;
+
+    const tablesEl = document.getElementById('termTablesList');
+    tablesEl.innerHTML = data.tables.map(renderObjectRow).join('');
+
+    const viewsEl = document.getElementById('termViewsList');
+    viewsEl.innerHTML = data.views.map(renderObjectRow).join('');
+
+    document.querySelectorAll('.term-obj-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sql = `SELECT * FROM ${btn.dataset.name};`;
+        document.getElementById('sqlEditor').value = sql;
+        runManagerSqlQuery(sql);
+      });
+    });
+
+    document.querySelectorAll('.term-desc-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sql = `DESCRIBE ${btn.dataset.desc};`;
+        document.getElementById('sqlEditor').value = sql;
+        runManagerSqlQuery(sql);
+      });
+    });
+
+    const select = document.getElementById('exportTableSelect');
+    const allObjs = [...data.tables, ...data.views];
+    select.innerHTML = allObjs
+      .map((o) => `<option value="${escapeHtml(o.name)}">${escapeHtml(o.name)} (${o.rowCount} rows)</option>`)
+      .join('');
+  } catch (err) {
+    showTermError(err.message);
+  }
+}
+
+async function loadManagerPresets() {
   try {
     const data = await api('/api/sql/presets');
-    const bar = document.getElementById('sqlPresetsBar');
+    const bar = document.getElementById('termPresetsList');
     bar.innerHTML = data.presets
-      .map((p, idx) => `<button type="button" class="preset-btn" data-idx="${idx}" title="${escapeHtml(p.category)}">${escapeHtml(p.title)}</button>`)
+      .map((p, idx) => `<button type="button" class="term-preset-item" data-idx="${idx}" title="${escapeHtml(p.category)}">${escapeHtml(p.title)}</button>`)
       .join('');
-    bar.querySelectorAll('.preset-btn').forEach((btn) => {
+    bar.querySelectorAll('.term-preset-item').forEach((btn) => {
       btn.addEventListener('click', () => {
         const preset = data.presets[Number(btn.dataset.idx)];
-        document.getElementById('sqlEditor').value = preset.sql;
-        runSqlQuery();
+        document.getElementById('sqlEditor').value = preset.sql + ';';
+        runManagerSqlQuery(preset.sql);
       });
     });
   } catch (err) {
@@ -626,71 +777,273 @@ async function loadSqlPresets() {
   }
 }
 
-async function runSqlQuery() {
-  const sql = document.getElementById('sqlEditor').value;
-  hideAlert('sqlErrorBox');
+function showTermError(msg) {
+  const box = document.getElementById('sqlErrorBox');
+  box.textContent = `ERROR: ${msg}`;
+  box.classList.remove('hidden');
+}
+
+function hideTermError() {
+  document.getElementById('sqlErrorBox').classList.add('hidden');
+}
+
+function pushSqlHistory(sql) {
+  const trimmed = sql.trim();
+  if (!trimmed) return;
+  if (state.sqlHistory[state.sqlHistory.length - 1] !== trimmed) {
+    state.sqlHistory.push(trimmed);
+    if (state.sqlHistory.length > 50) state.sqlHistory.shift();
+    localStorage.setItem('medcore_sql_history', JSON.stringify(state.sqlHistory));
+  }
+  state.historyIndex = state.sqlHistory.length;
+}
+
+async function runManagerSqlQuery(overrideSql) {
+  const editor = document.getElementById('sqlEditor');
+  const sql = (overrideSql !== undefined ? overrideSql : editor.value).trim();
+  hideTermError();
+
+  if (!sql) {
+    showTermError('SQL query cannot be empty.');
+    return;
+  }
+
+  pushSqlHistory(sql);
+  document.getElementById('termEchoLine').textContent = `sql> ${sql.replace(/\s+/g, ' ')}`;
+
   const thead = document.querySelector('#sqlResultTable thead');
   const tbody = document.querySelector('#sqlResultTable tbody');
 
   try {
-    const res = await api('/api/sql/execute', {
+    const res = await api('/api/manager/sql', {
       method: 'POST',
       body: JSON.stringify({ sql })
     });
     state.lastSqlResult = res;
-    document.getElementById('sqlMeta').textContent = `${res.rowCount} row(s) returned in ${res.executionMs} ms (${res.engine})`;
-    document.getElementById('exportCsvBtn').classList.toggle('hidden', res.rows.length === 0);
+    document.getElementById('sqlMeta').textContent = `${res.rowCount} row(s) · ${res.executionMs} ms · ${res.engine}`;
+    document.getElementById('queryExportGroup').classList.toggle('hidden', res.rows.length === 0);
 
     if (res.columns.length === 0) {
       thead.innerHTML = '';
-      tbody.innerHTML = '<tr><td class="muted">Query executed successfully (0 rows returned).</td></tr>';
-      return;
+      tbody.innerHTML = '<tr><td class="term-null">Query executed successfully (0 rows returned).</td></tr>';
+    } else {
+      thead.innerHTML = `<tr>${res.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr>`;
+      tbody.innerHTML = res.rows
+        .map(
+          (row) =>
+            `<tr>${res.columns
+              .map((c) => `<td>${row[c] === null || row[c] === undefined ? '<span class="term-null">NULL</span>' : escapeHtml(row[c])}</td>`)
+              .join('')}</tr>`
+        )
+        .join('');
     }
 
-    thead.innerHTML = `<tr>${res.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr>`;
-    tbody.innerHTML = res.rows
-      .map(
-        (row) => `<tr>${res.columns.map((c) => `<td>${row[c] === null || row[c] === undefined ? '<span class="muted">NULL</span>' : escapeHtml(row[c])}</td>`).join('')}</tr>`
-      )
-      .join('');
+    // Refresh sidebar row counts if statement may have mutated data/schema
+    if (/^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|TRUNCATE)\b/i.test(sql)) {
+      loadManagerSchemaSidebar();
+    }
   } catch (err) {
+    state.lastSqlResult = null;
     document.getElementById('sqlMeta').textContent = '';
-    document.getElementById('exportCsvBtn').classList.add('hidden');
+    document.getElementById('queryExportGroup').classList.add('hidden');
     thead.innerHTML = '';
     tbody.innerHTML = '';
-    showAlert('sqlErrorBox', err.message, 'error');
+    if (/Unauthorized|Forbidden/i.test(err.message)) {
+      state.managerToken = null;
+      sessionStorage.removeItem('medcore_mgr_token');
+      showManagerLoginGate();
+      showAlert('managerAuthAlert', 'Session expired. Please sign in again.', 'error');
+      return;
+    }
+    showTermError(err.message);
   }
 }
 
-document.getElementById('runSqlBtn').addEventListener('click', runSqlQuery);
-document.getElementById('clearSqlBtn').addEventListener('click', () => {
-  document.getElementById('sqlEditor').value = '';
+document.getElementById('runSqlBtn').addEventListener('click', () => runManagerSqlQuery());
+document.getElementById('refreshTablesBtn').addEventListener('click', loadManagerSchemaSidebar);
+document.getElementById('clearOutputBtn').addEventListener('click', () => {
+  state.lastSqlResult = null;
   document.querySelector('#sqlResultTable thead').innerHTML = '';
   document.querySelector('#sqlResultTable tbody').innerHTML = '';
   document.getElementById('sqlMeta').textContent = '';
-  document.getElementById('exportCsvBtn').classList.add('hidden');
-  hideAlert('sqlErrorBox');
+  document.getElementById('termEchoLine').textContent = 'Output cleared.';
+  document.getElementById('queryExportGroup').classList.add('hidden');
+  hideTermError();
 });
 
 document.getElementById('sqlEditor').addEventListener('keydown', (e) => {
+  const editor = e.target;
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault();
-    runSqlQuery();
+    runManagerSqlQuery();
+    return;
+  }
+
+  if (e.key === 'ArrowUp' && state.sqlHistory.length > 0) {
+    const beforeCursor = editor.value.slice(0, editor.selectionStart);
+    if (!beforeCursor.includes('\n')) {
+      e.preventDefault();
+      if (state.historyIndex <= 0) state.historyIndex = 0;
+      else state.historyIndex -= 1;
+      editor.value = state.sqlHistory[state.historyIndex] || '';
+    }
+  } else if (e.key === 'ArrowDown' && state.sqlHistory.length > 0) {
+    const afterCursor = editor.value.slice(editor.selectionEnd);
+    if (!afterCursor.includes('\n')) {
+      e.preventDefault();
+      if (state.historyIndex < state.sqlHistory.length - 1) {
+        state.historyIndex += 1;
+        editor.value = state.sqlHistory[state.historyIndex];
+      } else {
+        state.historyIndex = state.sqlHistory.length;
+        editor.value = '';
+      }
+    }
   }
 });
 
-document.getElementById('exportCsvBtn').addEventListener('click', () => {
-  if (!state.lastSqlResult || !state.lastSqlResult.rows.length) return;
-  const { columns, rows } = state.lastSqlResult;
-  const csvLines = [
-    columns.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','),
-    ...rows.map((r) => columns.map((c) => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(','))
-  ];
-  const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'sql_query_result.csv';
-  a.click();
+// ---------------------------------------------------------------------------
+// MANAGER EXPORT HANDLERS (CSV & EXCEL .XLSX & FULL DB)
+// ---------------------------------------------------------------------------
+async function downloadAuthenticatedFile(url, options = {}, defaultFilename = 'export.bin') {
+  const statusEl = document.getElementById('exportPanelStatus');
+  statusEl.textContent = 'Preparing export...';
+  statusEl.classList.remove('hidden');
+
+  const headers = { ...(options.headers || {}) };
+  if (state.managerToken) {
+    headers.Authorization = `Bearer ${state.managerToken}`;
+  }
+
+  const res = await fetch(url, {
+    credentials: 'include',
+    ...options,
+    headers
+  });
+
+  if (!res.ok) {
+    let errMsg = 'Export failed';
+    try {
+      const errData = await res.json();
+      errMsg = errData.error || errMsg;
+    } catch {
+      // ignore
+    }
+    statusEl.classList.add('hidden');
+    throw new Error(errMsg);
+  }
+
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : defaultFilename;
+
+  const blob = await res.blob();
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(link.href);
+
+  statusEl.textContent = `Downloaded ${filename}`;
+  setTimeout(() => statusEl.classList.add('hidden'), 3500);
+}
+
+document.getElementById('exportQueryCsvBtn').addEventListener('click', async () => {
+  if (!state.lastSqlResult) return;
+  try {
+    await downloadAuthenticatedFile(
+      '/api/manager/export/query',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          columns: state.lastSqlResult.columns,
+          rows: state.lastSqlResult.rows,
+          format: 'csv',
+          filename: 'query_result'
+        })
+      },
+      'query_result.csv'
+    );
+  } catch (err) {
+    showTermError(err.message);
+  }
+});
+
+document.getElementById('exportQueryXlsxBtn').addEventListener('click', async () => {
+  if (!state.lastSqlResult) return;
+  try {
+    await downloadAuthenticatedFile(
+      '/api/manager/export/query',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          columns: state.lastSqlResult.columns,
+          rows: state.lastSqlResult.rows,
+          format: 'xlsx',
+          filename: 'query_result'
+        })
+      },
+      'query_result.xlsx'
+    );
+  } catch (err) {
+    showTermError(err.message);
+  }
+});
+
+document.getElementById('exportSingleCsvBtn').addEventListener('click', async () => {
+  const tableName = document.getElementById('exportTableSelect').value;
+  if (!tableName) return;
+  try {
+    await downloadAuthenticatedFile(
+      `/api/manager/export/table/${encodeURIComponent(tableName)}?format=csv`,
+      {},
+      `${tableName}.csv`
+    );
+  } catch (err) {
+    showTermError(err.message);
+  }
+});
+
+document.getElementById('exportSingleXlsxBtn').addEventListener('click', async () => {
+  const tableName = document.getElementById('exportTableSelect').value;
+  if (!tableName) return;
+  try {
+    await downloadAuthenticatedFile(
+      `/api/manager/export/table/${encodeURIComponent(tableName)}?format=xlsx`,
+      {},
+      `${tableName}.xlsx`
+    );
+  } catch (err) {
+    showTermError(err.message);
+  }
+});
+
+document.getElementById('exportFullXlsxBtn').addEventListener('click', async () => {
+  try {
+    await downloadAuthenticatedFile(
+      '/api/manager/export/full?format=xlsx',
+      {},
+      'hospital_dbms_full.xlsx'
+    );
+  } catch (err) {
+    showTermError(err.message);
+  }
+});
+
+document.getElementById('exportFullCsvZipBtn').addEventListener('click', async () => {
+  try {
+    await downloadAuthenticatedFile(
+      '/api/manager/export/full?format=csv-zip',
+      {},
+      'hospital_dbms_csv_export.zip'
+    );
+  } catch (err) {
+    showTermError(err.message);
+  }
 });
 
 initApp();

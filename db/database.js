@@ -494,13 +494,80 @@ async function query(sql, params = []) {
   return sqlJsRun(sql, params);
 }
 
-async function executeRawConsoleQuery(rawSql) {
+async function listDatabaseObjects() {
+  await initDatabase();
+  const tables = [];
+  const views = [];
+
+  if (mode === 'mysql') {
+    const dbName = process.env.DB_NAME || 'hospital_dbms';
+    const objs = await query(
+      `SELECT TABLE_NAME AS name, TABLE_TYPE AS type
+       FROM information_schema.TABLES
+       WHERE TABLE_SCHEMA = ?
+       ORDER BY TABLE_TYPE, TABLE_NAME`,
+      [dbName]
+    );
+    for (const o of objs) {
+      const safeName = String(o.name).replace(/`/g, '');
+      const cntRows = await query(`SELECT COUNT(*) AS cnt FROM \`${safeName}\``);
+      const item = { name: o.name, rowCount: Number(cntRows[0]?.cnt || 0) };
+      if (o.type === 'VIEW') views.push(item);
+      else tables.push(item);
+    }
+    return { tables, views };
+  }
+
+  const objs = sqlJsAll(
+    `SELECT name, type FROM sqlite_master
+     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+     ORDER BY type, name`
+  );
+  for (const o of objs) {
+    const safeName = String(o.name).replace(/"/g, '');
+    const cntRows = sqlJsAll(`SELECT COUNT(*) AS cnt FROM "${safeName}"`);
+    const item = { name: o.name, rowCount: Number(cntRows[0]?.cnt || 0) };
+    if (o.type === 'view') views.push(item);
+    else tables.push(item);
+  }
+  return { tables, views };
+}
+
+async function getTableOrViewData(objectName) {
+  await initDatabase();
+  const { tables, views } = await listDatabaseObjects();
+  const allowed = [...tables, ...views].find(
+    (item) => item.name.toLowerCase() === String(objectName).trim().toLowerCase()
+  );
+  if (!allowed) {
+    throw new Error(`Table or view "${objectName}" does not exist.`);
+  }
+
+  if (mode === 'mysql') {
+    const safeName = allowed.name.replace(/`/g, '');
+    const [rows, fields] = await mysqlPool.query(`SELECT * FROM \`${safeName}\``);
+    const columns = fields ? fields.map((f) => f.name) : (rows[0] ? Object.keys(rows[0]) : []);
+    return { name: allowed.name, columns, rows };
+  }
+
+  const safeName = allowed.name.replace(/"/g, '');
+  const sql = `SELECT * FROM "${safeName}"`;
+  const rows = sqlJsAll(sql);
+  let columns = rows.length > 0 ? Object.keys(rows[0]) : [];
+  if (columns.length === 0) {
+    const res = sqlJsDb.exec(sql);
+    if (res.length > 0) columns = res[0].columns;
+  }
+  return { name: allowed.name, columns, rows };
+}
+
+async function executeRawConsoleQuery(rawSql, options = {}) {
   await initDatabase();
   const cleaned = rawSql.trim().replace(/;+\s*$/, '');
   const upper = cleaned.toUpperCase();
 
   const allowedPrefixes = ['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH'];
-  const allowWrite = String(process.env.ALLOW_WRITE_SQL || '').toLowerCase() === 'true';
+  const allowWrite = options.allowWrite === true || String(process.env.ALLOW_WRITE_SQL || '').toLowerCase() === 'true';
 
   if (cleaned.includes(';')) {
     throw new Error('Please run one SQL statement at a time (semicolons inside a query are blocked).');
@@ -510,7 +577,7 @@ async function executeRawConsoleQuery(rawSql) {
     (p) => upper === p || upper.startsWith(p + ' ') || upper.startsWith(p + '\n') || upper.startsWith(p + '\t')
   );
   if (!isReadQuery && !allowWrite) {
-    throw new Error('Only read/inspection queries (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH) are enabled in the SQL Console. Use the portal forms for INSERT/UPDATE actions.');
+    throw new Error('Only read/inspection queries (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH) are permitted.');
   }
 
   const start = performance.now();
@@ -532,15 +599,24 @@ async function executeRawConsoleQuery(rawSql) {
   }
 
   let execSql = cleaned;
-  if (/^SHOW\s+TABLES$/i.test(cleaned)) {
+  let isCustomMetaQuery = false;
+  if (/^SHOW\s+DATABASES$/i.test(cleaned)) {
+    const dbName = (process.env.DB_NAME || 'hospital_dbms').replace(/'/g, "''");
+    execSql = `SELECT '${dbName}' AS Database_Name`;
+    isCustomMetaQuery = true;
+  } else if (/^SHOW\s+TABLES$/i.test(cleaned)) {
     execSql = `SELECT name AS Tables_in_hospital_dbms, type AS Object_Type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name`;
+    isCustomMetaQuery = true;
   } else if (/^SHOW\s+FULL\s+TABLES$/i.test(cleaned)) {
     execSql = `SELECT name AS Tables_in_hospital_dbms, UPPER(type) AS Table_type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name`;
+    isCustomMetaQuery = true;
   } else if (/^SHOW\s+TRIGGERS/i.test(cleaned)) {
     execSql = `SELECT name AS Trigger_Name, tbl_name AS Table_Name, sql AS Definition FROM sqlite_master WHERE type = 'trigger'`;
+    isCustomMetaQuery = true;
   } else if (/^(DESCRIBE|DESC)\s+([a-zA-Z0-9_]+)$/i.test(cleaned)) {
     const tableName = cleaned.split(/\s+/)[1];
     execSql = `PRAGMA table_info(${tableName})`;
+    isCustomMetaQuery = true;
   } else {
     execSql = execSql
       .replace(/TIMESTAMPDIFF\s*\(\s*YEAR\s*,\s*([^,]+?)\s*,\s*CURDATE\(\)\s*\)/gi, "CAST((julianday('now') - julianday($1)) / 365.25 AS INTEGER)")
@@ -549,7 +625,7 @@ async function executeRawConsoleQuery(rawSql) {
   }
 
   const upperExec = execSql.trim().toUpperCase();
-  if (upperExec.startsWith('SELECT') || upperExec.startsWith('WITH') || upperExec.startsWith('PRAGMA') || upperExec.startsWith('EXPLAIN')) {
+  if (isCustomMetaQuery || upperExec.startsWith('SELECT') || upperExec.startsWith('WITH') || upperExec.startsWith('PRAGMA') || upperExec.startsWith('EXPLAIN')) {
     const rows = sqlJsAll(execSql);
     const executionMs = Number((performance.now() - start).toFixed(2));
     let columns = rows.length > 0 ? Object.keys(rows[0]) : [];
@@ -575,5 +651,7 @@ module.exports = {
   initDatabase,
   getDbStatus,
   query,
+  listDatabaseObjects,
+  getTableOrViewData,
   executeRawConsoleQuery
 };

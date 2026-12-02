@@ -40,7 +40,7 @@
       <div class="auth-panel">
         <div class="auth-heading">
           <h2>Sign in to your account</h2>
-          <p>Access patient records, consultations, pharmacy stock, and SQL analytics.</p>
+          <p>Access patient records, consultations, and pharmacy inventory.</p>
         </div>
 
         <div class="segment-control" role="tablist">
@@ -153,6 +153,146 @@
 
           <button type="submit" class="btn btn-primary btn-full">Create account</button>
         </form>
+
+        <div class="manager-entry-bar">
+          <button id="openManagerGateBtn" type="button" class="manager-entry-btn">
+            <span class="term-glyph">&gt;_</span>
+            <span>Manager Portal / SQL Terminal</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== MANAGER LOGIN GATE ==================== -->
+    <section id="managerLoginSection" class="auth-center hidden">
+      <div class="auth-panel manager-gate-panel">
+        <div class="manager-gate-badge">
+          <span class="term-glyph">&gt;_</span>
+          <span>Database Administrator</span>
+        </div>
+        <div class="auth-heading">
+          <h2>Manager SQL Terminal</h2>
+          <p>Enter the Manager password to access the full MySQL terminal and data exports.</p>
+        </div>
+
+        <div id="managerAuthAlert" class="alert hidden"></div>
+
+        <form id="managerLoginForm" class="form-stack">
+          <div class="field">
+            <label for="managerPasswordInput">Manager password</label>
+            <input id="managerPasswordInput" type="password" placeholder="Enter manager password" autocomplete="current-password" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Unlock SQL Terminal</button>
+          <button id="backFromManagerGateBtn" type="button" class="btn btn-secondary btn-full">Back to User Login</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- ==================== MANAGER WEB SQL TERMINAL ==================== -->
+    <section id="managerTerminalSection" class="manager-shell hidden">
+      <div class="term-topbar">
+        <div class="term-title-group">
+          <span class="term-glyph-lg">&gt;_</span>
+          <div>
+            <h2>Manager Web SQL Terminal</h2>
+            <p id="termConnectionLine" class="term-sub">Connected to hospital_dbms</p>
+          </div>
+        </div>
+        <div class="term-topbar-actions">
+          <button id="refreshTablesBtn" type="button" class="term-btn term-btn-ghost">Refresh Schema</button>
+          <button id="managerLogoutBtn" type="button" class="term-btn term-btn-danger">Logout</button>
+        </div>
+      </div>
+
+      <div class="term-workspace">
+        <!-- Left Sidebar: Tables, Views, Presets & Export Data Panel -->
+        <aside class="term-sidebar">
+          <div class="term-side-block">
+            <div class="term-side-head">
+              <span>TABLES</span>
+              <span id="termTableCount" class="term-count">0</span>
+            </div>
+            <div id="termTablesList" class="term-object-list"></div>
+          </div>
+
+          <div class="term-side-block">
+            <div class="term-side-head">
+              <span>VIEWS</span>
+              <span id="termViewCount" class="term-count">0</span>
+            </div>
+            <div id="termViewsList" class="term-object-list"></div>
+          </div>
+
+          <div class="term-side-block">
+            <div class="term-side-head">
+              <span>QUICK QUERIES</span>
+            </div>
+            <div id="termPresetsList" class="term-presets-list"></div>
+          </div>
+
+          <div class="term-side-block term-export-panel">
+            <div class="term-side-head">
+              <span>EXPORT DATA</span>
+            </div>
+            <div class="term-export-form">
+              <label for="exportTableSelect" class="term-label">Select Table / View</label>
+              <select id="exportTableSelect" class="term-select"></select>
+              <div class="term-export-row">
+                <button id="exportSingleCsvBtn" type="button" class="term-btn term-btn-ghost">Table .CSV</button>
+                <button id="exportSingleXlsxBtn" type="button" class="term-btn term-btn-ghost">Table .XLSX</button>
+              </div>
+              <div class="term-divider"></div>
+              <button id="exportFullXlsxBtn" type="button" class="term-btn term-btn-accent term-btn-full">
+                Export Full Database (Excel)
+              </button>
+              <button id="exportFullCsvZipBtn" type="button" class="term-btn term-btn-ghost term-btn-full">
+                Export All Tables (CSV .ZIP)
+              </button>
+              <div id="exportPanelStatus" class="term-export-status hidden"></div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right Main Terminal Area -->
+        <div class="term-main">
+          <div class="term-prompt-box">
+            <div class="term-prompt-bar">
+              <span class="term-prompt-label">mysql@hospital_dbms&gt;</span>
+              <span class="term-prompt-hints">Up/Down: History · Ctrl+Enter: Run</span>
+            </div>
+            <textarea
+              id="sqlEditor"
+              class="term-editor"
+              rows="5"
+              spellcheck="false"
+              placeholder="Type any SQL query... e.g. SHOW TABLES; or SELECT * FROM PATIENT;"
+            >SHOW TABLES;</textarea>
+            <div class="term-actions">
+              <button id="runSqlBtn" type="button" class="term-btn term-btn-primary">Execute Query</button>
+              <button id="clearOutputBtn" type="button" class="term-btn term-btn-ghost">Clear Output</button>
+              <span id="sqlMeta" class="term-meta"></span>
+            </div>
+          </div>
+
+          <div id="sqlErrorBox" class="term-error hidden"></div>
+
+          <div class="term-result-panel">
+            <div class="term-result-bar">
+              <div id="termEchoLine" class="term-echo">Ready. Select a table on the left or run a SQL query above.</div>
+              <div id="queryExportGroup" class="term-result-exports hidden">
+                <button id="exportQueryCsvBtn" type="button" class="term-btn term-btn-ghost">Download CSV</button>
+                <button id="exportQueryXlsxBtn" type="button" class="term-btn term-btn-accent">Download Excel (.xlsx)</button>
+              </div>
+            </div>
+
+            <div class="term-table-scroll">
+              <table id="sqlResultTable" class="term-table">
+                <thead></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -161,7 +301,6 @@
       <div class="subnav">
         <div class="nav-tabs" role="tablist">
           <button type="button" class="nav-tab active" data-tab="dashboard">Overview</button>
-          <button type="button" class="nav-tab" data-tab="sql">SQL Console</button>
           <button type="button" class="nav-tab" data-tab="schema">Database Schema</button>
         </div>
         <button id="refreshWorkspaceBtn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
@@ -440,42 +579,7 @@
         </div>
       </div>
 
-      <!-- TAB 2: LIVE SQL QUERY CONSOLE -->
-      <div id="tabSql" class="tab-panel hidden">
-        <section class="panel">
-          <div class="panel-head">
-            <div>
-              <h3>SQL Query Console</h3>
-              <p class="panel-desc">Run <code>SELECT</code>, <code>JOIN</code>, <code>GROUP BY</code>, <code>SHOW TABLES</code>, or <code>DESCRIBE</code> queries directly against the database.</p>
-            </div>
-            <button id="exportCsvBtn" type="button" class="btn btn-secondary btn-sm hidden">Download CSV</button>
-          </div>
-
-          <div class="preset-row" id="sqlPresetsBar"></div>
-
-          <div class="field">
-            <textarea id="sqlEditor" rows="6" spellcheck="false" placeholder="SELECT * FROM v_doctor_workload;">SELECT * FROM v_doctor_workload ORDER BY total_appointments DESC;</textarea>
-          </div>
-
-          <div class="sql-toolbar">
-            <button id="runSqlBtn" type="button" class="btn btn-primary">Run query</button>
-            <button id="clearSqlBtn" type="button" class="btn btn-secondary">Clear</button>
-            <span class="shortcut-hint">Ctrl + Enter</span>
-            <span id="sqlMeta" class="sql-meta"></span>
-          </div>
-
-          <div id="sqlErrorBox" class="alert alert-error hidden"></div>
-
-          <div class="table-scroll sql-table-box">
-            <table id="sqlResultTable">
-              <thead></thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </section>
-      </div>
-
-      <!-- TAB 3: SCHEMA REFERENCE -->
+      <!-- TAB 2: SCHEMA REFERENCE -->
       <div id="tabSchema" class="tab-panel hidden">
         <section class="panel">
           <div class="panel-head">

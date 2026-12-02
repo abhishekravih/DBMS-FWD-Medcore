@@ -1,19 +1,29 @@
 require('dotenv').config();
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
+const XLSX = require('xlsx');
+const JSZip = require('jszip');
 const {
   initDatabase,
   getDbStatus,
   query,
+  listDatabaseObjects,
+  getTableOrViewData,
   executeRawConsoleQuery
 } = require('./db/database');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+const MANAGER_PASSWORD = process.env.MANAGER_PASSWORD || '1234';
+const MANAGER_SECRET =
+  process.env.MANAGER_SECRET ||
+  crypto.createHash('sha256').update(`medcore-mgr-secret-${MANAGER_PASSWORD}`).digest('hex');
+const MANAGER_COOKIE = 'medcore_mgr_token';
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(async (req, res, next) => {
   try {
@@ -23,6 +33,124 @@ app.use(async (req, res, next) => {
     next(err);
   }
 });
+
+// ----------------------------------------------------------------------------
+// Manager Signed-Token Authentication Helpers
+// ----------------------------------------------------------------------------
+function parseCookies(cookieHeader) {
+  const cookies = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    cookies[key] = decodeURIComponent(val);
+  }
+  return cookies;
+}
+
+function signManagerToken() {
+  const payload = {
+    role: 'manager',
+    iat: Date.now(),
+    exp: Date.now() + 12 * 60 * 60 * 1000
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', MANAGER_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyManagerToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [encoded, sig] = token.split('.');
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto.createHmac('sha256', MANAGER_SECRET).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (payload.role !== 'manager' || Date.now() > Number(payload.exp || 0)) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function extractManagerToken(req) {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[MANAGER_COOKIE] || null;
+}
+
+function requireManagerAuth(req, res, next) {
+  const token = extractManagerToken(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized: Manager authentication required.' });
+  }
+  const payload = verifyManagerToken(token);
+  if (!payload) {
+    return res.status(403).json({ error: 'Forbidden: Invalid or expired Manager session.' });
+  }
+  req.manager = payload;
+  next();
+}
+
+// ----------------------------------------------------------------------------
+// Export Formatting Helpers (CSV & Excel .xlsx)
+// ----------------------------------------------------------------------------
+function escapeCsvCell(val) {
+  if (val === null || val === undefined) return '';
+  const str = String(val);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function toCsvBuffer(columns, rows) {
+  const cols = columns && columns.length ? columns : (rows[0] ? Object.keys(rows[0]) : []);
+  const headerLine = cols.map(escapeCsvCell).join(',');
+  const dataLines = rows.map((row) => cols.map((col) => escapeCsvCell(row[col])).join(','));
+  const content = '\uFEFF' + [headerLine, ...dataLines].join('\r\n');
+  return Buffer.from(content, 'utf8');
+}
+
+function buildWorksheet(columns, rows) {
+  const cols = columns && columns.length ? columns : (rows[0] ? Object.keys(rows[0]) : []);
+  let ws;
+  if (rows.length > 0) {
+    ws = XLSX.utils.json_to_sheet(rows, { header: cols });
+  } else {
+    ws = XLSX.utils.aoa_to_sheet([cols]);
+  }
+  ws['!cols'] = cols.map((c) => {
+    const maxLen = Math.max(
+      String(c).length,
+      ...rows.slice(0, 200).map((r) => String(r[c] ?? '').length)
+    );
+    return { wch: Math.min(Math.max(maxLen + 3, 12), 48) };
+  });
+  return ws;
+}
+
+function toWorkbookBuffer(sheets) {
+  const wb = XLSX.utils.book_new();
+  for (const sheet of sheets) {
+    const safeTitle = String(sheet.name).slice(0, 31).replace(/[\\/*?:[\]]/g, '_');
+    const ws = buildWorksheet(sheet.columns, sheet.rows);
+    XLSX.utils.book_append_sheet(wb, ws, safeTitle);
+  }
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
 
 // ----------------------------------------------------------------------------
 // Health & Metadata
@@ -457,13 +585,50 @@ app.patch('/api/medicines/:medId', async (req, res) => {
 });
 
 // ----------------------------------------------------------------------------
-// Live SQL Query Console & Analytical Presets
+// Manager Authentication & Protected SQL Terminal / Export Endpoints
 // ----------------------------------------------------------------------------
-app.get('/api/sql/presets', (req, res) => {
+app.post('/api/manager/login', (req, res) => {
+  const provided = String(req.body?.password ?? '');
+  const a = Buffer.from(provided);
+  const b = Buffer.from(MANAGER_PASSWORD);
+  const valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+  if (!valid) {
+    return res.status(401).json({ error: 'Invalid Manager password.' });
+  }
+  const token = signManagerToken();
+  res.cookie(MANAGER_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: Boolean(process.env.VERCEL),
+    maxAge: 12 * 60 * 60 * 1000,
+    path: '/'
+  });
+  res.json({ ok: true, role: 'manager', token });
+});
+
+app.get('/api/manager/session', requireManagerAuth, (req, res) => {
+  res.json({ ok: true, role: 'manager', exp: req.manager.exp });
+});
+
+app.post('/api/manager/logout', (req, res) => {
+  res.clearCookie(MANAGER_COOKIE, { path: '/' });
+  res.json({ ok: true });
+});
+
+app.get('/api/manager/tables', requireManagerAuth, async (req, res) => {
+  try {
+    const objects = await listDatabaseObjects();
+    res.json(objects);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/sql/presets', requireManagerAuth, (req, res) => {
   res.json({
     presets: [
       {
-        title: '1. Multi-Table Join: Full Prescription Billing',
+        title: '1. Multi-Table Join: Prescription Billing',
         category: 'JOIN + Derived Attribute',
         sql: `SELECT pr.presc_id, p.name AS patient_name, d.name AS doctor_name,
        m.med_name, ph.pharmacy_name, pr.quantity, m.unit_price,
@@ -477,22 +642,22 @@ JOIN PHARMACY ph ON m.pharmacy_id = ph.pharmacy_id
 ORDER BY line_total DESC`
       },
       {
-        title: '2. View: Doctor Workload & In-Charge Patients',
+        title: '2. View: Doctor Workload',
         category: 'VIEW + Aggregation',
         sql: `SELECT * FROM v_doctor_workload ORDER BY total_appointments DESC`
       },
       {
-        title: '3. View: Pharmacy Revenue & Units Dispensed',
+        title: '3. View: Pharmacy Revenue',
         category: 'VIEW + Revenue',
         sql: `SELECT * FROM v_pharmacy_revenue ORDER BY total_revenue DESC`
       },
       {
-        title: '4. View: Patient Age & In-Charge Doctor',
+        title: '4. View: Patient Summary',
         category: 'VIEW + Derived Age',
         sql: `SELECT * FROM v_patient_summary ORDER BY patient_id`
       },
       {
-        title: '5. Subquery: Medicines Priced Above Average',
+        title: '5. Subquery: Above-Average Price Medicines',
         category: 'Subquery',
         sql: `SELECT m.medicine_id, m.med_name, m.unit_price, m.stock_qty, ph.pharmacy_name
 FROM MEDICINE m
@@ -501,7 +666,7 @@ WHERE m.unit_price > (SELECT AVG(unit_price) FROM MEDICINE)
 ORDER BY m.unit_price DESC`
       },
       {
-        title: '6. GROUP BY + HAVING: Low Stock & High Demand',
+        title: '6. GROUP BY + HAVING: Low Stock / High Demand',
         category: 'GROUP BY + HAVING',
         sql: `SELECT m.medicine_id, m.med_name, m.stock_qty,
        COALESCE(SUM(pr.quantity), 0) AS total_prescribed
@@ -512,7 +677,7 @@ HAVING m.stock_qty <= 20 OR COALESCE(SUM(pr.quantity), 0) >= 10
 ORDER BY m.stock_qty ASC`
       },
       {
-        title: '7. Show Database Tables & Views',
+        title: '7. Show Tables & Views',
         category: 'Schema Inspection',
         sql: `SHOW TABLES`
       }
@@ -520,16 +685,101 @@ ORDER BY m.stock_qty ASC`
   });
 });
 
-app.post('/api/sql/execute', async (req, res) => {
+async function handleManagerSqlExecute(req, res) {
   const { sql } = req.body;
   if (!sql || !sql.trim()) {
     return res.status(400).json({ error: 'SQL query cannot be empty.' });
   }
   try {
-    const result = await executeRawConsoleQuery(sql);
+    const result = await executeRawConsoleQuery(sql, { allowWrite: true });
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+}
+
+app.post('/api/sql/execute', requireManagerAuth, handleManagerSqlExecute);
+app.post('/api/manager/sql', requireManagerAuth, handleManagerSqlExecute);
+
+app.post('/api/manager/export/query', requireManagerAuth, (req, res) => {
+  try {
+    const { columns = [], rows = [], format = 'xlsx', filename = 'query_result' } = req.body || {};
+    if (!Array.isArray(rows) || !Array.isArray(columns)) {
+      return res.status(400).json({ error: 'Invalid export payload.' });
+    }
+    const safeBase = String(filename).replace(/[^a-zA-Z0-9_-]/g, '_') || 'query_result';
+    if (format === 'csv') {
+      const buf = toCsvBuffer(columns, rows);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.csv"`);
+      return res.send(buf);
+    }
+    const buf = toWorkbookBuffer([{ name: 'QueryResult', columns, rows }]);
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${safeBase}.xlsx"`);
+    return res.send(buf);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/manager/export/table/:name', requireManagerAuth, async (req, res) => {
+  try {
+    const format = String(req.query.format || 'csv').toLowerCase();
+    const tableData = await getTableOrViewData(req.params.name);
+    const safeName = tableData.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    if (format === 'xlsx') {
+      const buf = toWorkbookBuffer([tableData]);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}.xlsx"`);
+      return res.send(buf);
+    }
+
+    const buf = toCsvBuffer(tableData.columns, tableData.rows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}.csv"`);
+    return res.send(buf);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/manager/export/full', requireManagerAuth, async (req, res) => {
+  try {
+    const format = String(req.query.format || 'xlsx').toLowerCase();
+    const { tables } = await listDatabaseObjects();
+    const allSheets = [];
+    for (const t of tables) {
+      allSheets.push(await getTableOrViewData(t.name));
+    }
+
+    if (format === 'csv' || format === 'csv-zip') {
+      const zip = new JSZip();
+      for (const sheet of allSheets) {
+        zip.file(`${sheet.name}.csv`, toCsvBuffer(sheet.columns, sheet.rows));
+      }
+      const zipBuf = await zip.generateAsync({ type: 'nodebuffer' });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="hospital_dbms_csv_export.zip"');
+      return res.send(zipBuf);
+    }
+
+    const buf = toWorkbookBuffer(allSheets);
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader('Content-Disposition', 'attachment; filename="hospital_dbms_full.xlsx"');
+    return res.send(buf);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
